@@ -6,6 +6,7 @@ import 'package:screen_brightness/screen_brightness.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../models/book.dart';
 import '../services/db_service.dart';
+import '../services/translation_service.dart';
 import '../theme/lokabaca_theme.dart';
 
 class ReaderScreen extends StatefulWidget {
@@ -41,6 +42,16 @@ class _ReaderScreenState extends State<ReaderScreen> {
   int _totalPages = 1;
   double _brightness = 0.7;
   Set<int> _bookmarkedPages = {};
+
+  // Offline EN -> ID Translation Mode
+  PdfDocument? _pdfDoc;
+  bool _translateMode = false;
+  bool _isTranslating = false;
+  bool _isDownloadingModel = false;
+  String? _translatedText;
+  String? _translateError;
+  double _translateFontSize = 17.0;
+  final ScrollController _translateScroll = ScrollController();
 
   Timer? _saveDebounce;
   Timer? _restTimer;
@@ -111,6 +122,150 @@ class _ReaderScreenState extends State<ReaderScreen> {
         totalPages: _totalPages,
       );
     });
+    if (_translateMode) {
+      _loadTranslationForPage(pageNumber);
+    }
+  }
+
+  Future<void> _toggleTranslateMode() async {
+    if (_translateMode) {
+      setState(() => _translateMode = false);
+      return;
+    }
+
+    if (_pdfDoc == null && _controller.isReady) {
+      _pdfDoc = _controller.document;
+    }
+
+    if (_pdfDoc == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Tunggu sebentar, halaman PDF masih dimuat...')),
+      );
+      return;
+    }
+
+    bool ready = false;
+    try {
+      ready = await TranslationService.instance.areEnIdModelsDownloaded().timeout(
+        const Duration(seconds: 8),
+        onTimeout: () => false,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _translateMode = true;
+        _isDownloadingModel = false;
+        _isTranslating = false;
+        _translateError = 'Gagal memeriksa kamus offline: $e';
+      });
+      return;
+    }
+
+    if (!ready) {
+      if (!mounted) return;
+      final cfg = ReaderThemeConfig.of(_themeMode);
+      final confirm = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: cfg.bgColor,
+          title: Text(
+            'Unduh Kamus Offline (EN → ID)',
+            style: TextStyle(fontFamily: 'serif', fontWeight: FontWeight.bold, color: cfg.fgColor),
+          ),
+          content: Text(
+            'Paket bahasa Inggris ke Indonesia (~30 MB) hanya perlu diunduh sekali. Setelah terunduh, semua terjemahan novel berjalan 100% offline tanpa kuota.',
+            style: TextStyle(color: cfg.fgColor.withValues(alpha: 0.85), height: 1.5),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text('Batal', style: TextStyle(color: cfg.fgColor.withValues(alpha: 0.7))),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: LokaColors.terracotta),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Unduh & Terjemahkan', style: TextStyle(color: Colors.white)),
+            ),
+          ],
+        ),
+      );
+      if (confirm != true) return;
+
+      setState(() {
+        _translateMode = true;
+        _isDownloadingModel = true;
+        _translateError = null;
+      });
+      try {
+        final ok = await TranslationService.instance.downloadEnIdModels().timeout(
+          const Duration(seconds: 120),
+          onTimeout: () => false,
+        );
+        if (!mounted) return;
+        setState(() => _isDownloadingModel = false);
+        if (!ok) {
+          setState(() => _translateError = 'Gagal mengunduh model bahasa. Pastikan HP terhubung ke internet lalu coba lagi.');
+          return;
+        }
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _isDownloadingModel = false;
+          _translateError = 'Gagal mengunduh model bahasa: $e';
+        });
+        return;
+      }
+    } else {
+      setState(() => _translateMode = true);
+    }
+
+    await _loadTranslationForPage(_currentPage);
+  }
+
+  Future<void> _loadTranslationForPage(int pageNumber, {bool forceRefresh = false}) async {
+    final doc = _pdfDoc;
+    if (doc == null) return;
+    setState(() {
+      _isTranslating = true;
+      _translateError = null;
+    });
+    try {
+      final res = await TranslationService.instance.translatePage(
+        bookId: widget.book.id,
+        pageNumber: pageNumber,
+        document: doc,
+        forceRefresh: forceRefresh,
+      );
+      if (!mounted || pageNumber != _currentPage) return;
+      setState(() {
+        _isTranslating = false;
+        if (res.isEmptyText) {
+          _translatedText = null;
+          _translateError = 'Halaman ini tidak memiliki teks yang bisa diekstrak (kemungkinan halaman gambar/scan).';
+        } else {
+          _translatedText = res.text;
+        }
+      });
+      if (_translateScroll.hasClients) {
+        _translateScroll.jumpTo(0);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isTranslating = false;
+        _translateError = 'Gagal menerjemahkan halaman: $e';
+      });
+    }
+  }
+
+  void _goToPage(int pageNumber) {
+    final p = pageNumber.clamp(1, _totalPages);
+    _controller.goToPage(pageNumber: p);
+    setState(() => _currentPage = p);
+    DbService.instance.updateLastPage(widget.book.id, p, totalPages: _totalPages);
+    if (_translateMode) {
+      _loadTranslationForPage(p);
+    }
   }
 
   Future<void> _setBrightness(double val) async {
@@ -208,9 +363,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
       ),
     );
     if (target != null) {
-      final p = target.clamp(1, _totalPages);
-      _controller.goToPage(pageNumber: p);
-      setState(() => _currentPage = p);
+      _goToPage(target);
     }
   }
 
@@ -218,6 +371,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
   void dispose() {
     _saveDebounce?.cancel();
     _restTimer?.cancel();
+    _translateScroll.dispose();
     DbService.instance.updateLastPage(widget.book.id, _currentPage, totalPages: _totalPages);
     _exitImmersive();
     WakelockPlus.disable().catchError((_) {});
@@ -253,6 +407,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     return false;
                   },
                   onViewerReady: (document, controller) {
+                    _pdfDoc = document;
                     if (mounted && document.pages.length != _totalPages) {
                       setState(() => _totalPages = document.pages.length);
                     }
@@ -262,6 +417,21 @@ class _ReaderScreenState extends State<ReaderScreen> {
               ),
             ),
           ),
+
+          // Full-Screen Indonesian Translation Reading View (same eye-comfort theme!)
+          if (_translateMode)
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTap: _toggleOverlay,
+                child: Container(
+                  color: cfg.bgColor,
+                  child: SafeArea(
+                    child: _buildTranslatedBody(cfg),
+                  ),
+                ),
+              ),
+            ),
 
           // 20-20-20 Eye-Rest Banner
           if (_show2020Banner)
@@ -321,6 +491,45 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontFamily: 'serif', fontSize: 15, fontWeight: FontWeight.bold, color: cfg.fgColor),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: Material(
+                      color: _translateMode ? LokaColors.terracotta : cfg.fgColor.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(18),
+                      child: InkWell(
+                        onTap: _toggleTranslateMode,
+                        borderRadius: BorderRadius.circular(18),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(18),
+                            border: Border.all(
+                              color: _translateMode ? LokaColors.terracottaWarm : cfg.fgColor.withValues(alpha: 0.25),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.translate,
+                                size: 15,
+                                color: _translateMode ? Colors.white : cfg.fgColor,
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                _translateMode ? 'ID' : 'Asli',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: _translateMode ? Colors.white : cfg.fgColor,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                   IconButton(
@@ -386,7 +595,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                           activeColor: LokaColors.terracottaWarm,
                           inactiveColor: cfg.fgColor.withValues(alpha: 0.2),
                           onChanged: (v) => setState(() => _currentPage = v.round()),
-                          onChangeEnd: (v) => _controller.goToPage(pageNumber: v.round()),
+                          onChangeEnd: (v) => _goToPage(v.round()),
                         ),
                       ),
                     ],
@@ -418,6 +627,157 @@ class _ReaderScreenState extends State<ReaderScreen> {
                 ],
               ),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTranslatedBody(ReaderThemeConfig cfg) {
+    if (_isDownloadingModel) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const CircularProgressIndicator(color: LokaColors.terracottaWarm),
+              const SizedBox(height: 18),
+              Text(
+                'Mengunduh Kamus Offline (EN → ID)...',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontFamily: 'serif', fontSize: 16, fontWeight: FontWeight.bold, color: cfg.fgColor),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Hanya dilakukan sekali (~30 MB). Mohon tunggu sebentar.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13, color: cfg.fgColor.withValues(alpha: 0.7)),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_isTranslating) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const CircularProgressIndicator(color: LokaColors.terracottaWarm),
+            const SizedBox(height: 16),
+            Text(
+              'Menerjemahkan Halaman $_currentPage...',
+              style: TextStyle(fontFamily: 'serif', fontSize: 15, color: cfg.fgColor),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (_translateError != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.translate, size: 40, color: cfg.fgColor.withValues(alpha: 0.5)),
+              const SizedBox(height: 14),
+              Text(
+                _translateError!,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 14, color: cfg.fgColor.withValues(alpha: 0.85), height: 1.5),
+              ),
+              const SizedBox(height: 18),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  OutlinedButton(
+                    onPressed: () => setState(() => _translateMode = false),
+                    style: OutlinedButton.styleFrom(side: BorderSide(color: cfg.fgColor.withValues(alpha: 0.35))),
+                    child: Text('Lihat PDF Asli', style: TextStyle(color: cfg.fgColor)),
+                  ),
+                  const SizedBox(width: 10),
+                  FilledButton(
+                    style: FilledButton.styleFrom(backgroundColor: LokaColors.terracotta),
+                    onPressed: () => _loadTranslationForPage(_currentPage, forceRefresh: true),
+                    child: const Text('Coba Lagi', style: TextStyle(color: Colors.white)),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final text = _translatedText ?? '';
+    return SingleChildScrollView(
+      controller: _translateScroll,
+      padding: EdgeInsets.fromLTRB(22, _showOverlay ? 68 : 24, 22, _showOverlay ? 148 : 40),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: LokaColors.moss.withValues(alpha: 0.25),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: LokaColors.moss),
+                ),
+                child: Text(
+                  'TERJEMAHAN OFFLINE · HAL. $_currentPage',
+                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, letterSpacing: 0.8, color: cfg.fgColor),
+                ),
+              ),
+              const Spacer(),
+              IconButton(
+                tooltip: 'Perkecil huruf',
+                onPressed: () => setState(() => _translateFontSize = (_translateFontSize - 1.5).clamp(13.0, 26.0)),
+                icon: Text('A-', style: TextStyle(fontWeight: FontWeight.bold, color: cfg.fgColor)),
+              ),
+              IconButton(
+                tooltip: 'Perbesar huruf',
+                onPressed: () => setState(() => _translateFontSize = (_translateFontSize + 1.5).clamp(13.0, 26.0)),
+                icon: Text('A+', style: TextStyle(fontWeight: FontWeight.bold, color: cfg.fgColor)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          SelectableText(
+            text,
+            style: TextStyle(
+              fontFamily: 'serif',
+              fontSize: _translateFontSize,
+              height: 1.75,
+              color: cfg.fgColor,
+            ),
+          ),
+          const SizedBox(height: 32),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              if (_currentPage > 1)
+                OutlinedButton.icon(
+                  onPressed: () => _goToPage(_currentPage - 1),
+                  style: OutlinedButton.styleFrom(side: BorderSide(color: cfg.fgColor.withValues(alpha: 0.3))),
+                  icon: Icon(Icons.chevron_left, color: cfg.fgColor),
+                  label: Text('Hal. ${_currentPage - 1}', style: TextStyle(color: cfg.fgColor)),
+                )
+              else
+                const SizedBox.shrink(),
+              if (_currentPage < _totalPages)
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(backgroundColor: LokaColors.terracotta),
+                  onPressed: () => _goToPage(_currentPage + 1),
+                  icon: const Icon(Icons.chevron_right, color: Colors.white),
+                  label: Text('Hal. ${_currentPage + 1}', style: const TextStyle(color: Colors.white)),
+                ),
+            ],
           ),
         ],
       ),
