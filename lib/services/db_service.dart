@@ -14,7 +14,7 @@ class DbService {
     final dbPath = p.join(dbDir, 'lokabaca.db');
     _db = await openDatabase(
       dbPath,
-      version: 2,
+      version: 3,
       onCreate: (database, version) async {
         await database.execute('''
           CREATE TABLE categories (
@@ -38,6 +38,7 @@ class DbService {
           )
         ''');
         await _createV2Tables(database);
+        await _createV3Tables(database);
 
         final now = DateTime.now().millisecondsSinceEpoch;
         for (final name in ['Teknis', 'Materi Kuliah', 'Jurnal', 'Novel']) {
@@ -47,6 +48,9 @@ class DbService {
       onUpgrade: (database, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await _createV2Tables(database);
+        }
+        if (oldVersion < 3) {
+          await _createV3Tables(database);
         }
       },
     );
@@ -71,6 +75,50 @@ class DbService {
         value TEXT NOT NULL
       )
     ''');
+  }
+
+  Future<void> _createV3Tables(Database database) async {
+    await database.execute('''
+      CREATE TABLE IF NOT EXISTS page_translations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        book_id INTEGER NOT NULL,
+        page_number INTEGER NOT NULL,
+        lang_pair TEXT NOT NULL DEFAULT 'en-id',
+        translated_text TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE(book_id, page_number, lang_pair),
+        FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+      )
+    ''');
+  }
+
+  // --- Page Translations Cache ---
+  Future<String?> getCachedTranslation(int bookId, int pageNumber, {String langPair = 'en-id'}) async {
+    final database = await db;
+    final rows = await database.query(
+      'page_translations',
+      columns: ['translated_text'],
+      where: 'book_id = ? AND page_number = ? AND lang_pair = ?',
+      whereArgs: [bookId, pageNumber, langPair],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['translated_text'] as String?;
+  }
+
+  Future<void> saveCachedTranslation(int bookId, int pageNumber, String text, {String langPair = 'en-id'}) async {
+    final database = await db;
+    await database.insert(
+      'page_translations',
+      {
+        'book_id': bookId,
+        'page_number': pageNumber,
+        'lang_pair': langPair,
+        'translated_text': text,
+        'created_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   // --- Settings ---
@@ -210,6 +258,7 @@ class DbService {
 
   Future<void> deleteBook(int bookId) async {
     final database = await db;
+    await database.delete('page_translations', where: 'book_id = ?', whereArgs: [bookId]);
     await database.delete('bookmarks', where: 'book_id = ?', whereArgs: [bookId]);
     await database.delete('books', where: 'id = ?', whereArgs: [bookId]);
   }
