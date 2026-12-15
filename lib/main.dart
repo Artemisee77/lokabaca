@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:pdfrx/pdfrx.dart';
-import 'screens/home_shell.dart';
+import 'screens/splash_screen.dart';
 import 'theme/lokabaca_theme.dart';
 
 void main() {
@@ -25,7 +25,7 @@ class LokaBacaApp extends StatelessWidget {
           surface: LokaColors.linenBg,
         ),
       ),
-      home: const HomeShell(),
+      home: const SplashScreen(),
     );
   }
 }
